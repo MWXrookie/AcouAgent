@@ -62,11 +62,14 @@ const scenarioLabels={plane_wave_2d:'二维平面波',point_source_2d:'二维点
 const statusLabels={candidate:'待独立验证',active:'已有验证记录',questioned:'需要重新验证',retired:'已停用'};
 const scenarioLabel=x=>scenarioLabels[x]||x,statusLabel=x=>statusLabels[x]||x;
 const qualityLabel=x=>x==='Q4'?'Q4 · 已有指定范围的物理验证记录':x==='Q2'?'Q2 · 候选，尚未独立认证':x;
-const verificationMethodLabels={fixed_analytic:'固定解析解对照',exact_magnitude_reference:'独立数值参考场对照',consistency_bundle:'多网格一致性核验',numeric_diagnostic:'基础数值诊断',numeric_prerequisites:'基础数值前置检查',signal_check:'基础信号检查'};
+const verificationMethodLabels={fixed_analytic:'固定解析解对照',exact_magnitude_reference:'独立数值参考场对照',consistency_bundle:'多网格一致性检查',numeric_diagnostic:'基础数值诊断',numeric_prerequisites:'基础数值前置检查',signal_check:'基础信号检查'};
 function verificationText(summary){
  if(!summary||typeof summary!=='object')return '未记录独立物理验证';
  const method=verificationMethodLabels[summary.method]||summary.method||'';
- return summary.passed?'已记录通过'+(method?'（'+method+'）':''):'待独立物理验证'+(method?'（仅完成'+method+'）':'');
+ if(summary.passed)return '已记录完整物理验证通过'+(method?'（'+method+'）':'');
+ if(summary.method==='consistency_bundle')return '未通过完整物理验证（仅通过多网格一致性检查，属 Q2 候选）';
+ if(summary.method==='fixed_analytic'||summary.method==='exact_magnitude_reference')return '待重新独立物理验证（历史曾记录'+method+'）';
+ return '待独立物理验证'+(method?'（仅完成'+method+'）':'');
 }
 function skillName(item){return plainMathText(rawSkillName(item))}
 function rawSkillName(item){

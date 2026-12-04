@@ -235,7 +235,13 @@ def preconditions_match(preconditions: Mapping[str, Any], parameters: Mapping[st
     return True
 
 
-def _summarize_verification(postconditions_raw: Any, validator_version: str) -> dict[str, Any]:
+def _summarize_verification(
+    postconditions_raw: Any,
+    validator_version: str,
+    *,
+    status: str | None = None,
+    quality_level: str | None = None,
+) -> dict[str, Any]:
     """Read-only summary of recorded version checks; never exposes hashes or grants trust."""
     summary: dict[str, Any] = {
         "passed": False,
@@ -251,14 +257,15 @@ def _summarize_verification(postconditions_raw: Any, validator_version: str) -> 
     if not isinstance(post, dict):
         return summary
     verdict = post.get("verdict")
+    eligible_for_full_pass = status == "active" and quality_level == "Q4"
     if post.get("fixed_analytic_pass") is True and verdict == "normal":
-        summary["passed"] = True
+        summary["passed"] = eligible_for_full_pass
         summary["method"] = "fixed_analytic"
     elif post.get("validation_scope") == "exact_magnitude_reference" and verdict == "normal":
-        summary["passed"] = True
+        summary["passed"] = eligible_for_full_pass
         summary["method"] = "exact_magnitude_reference"
     elif post.get("consistency_bundle_passed") is True:
-        summary["passed"] = True
+        # Self-consistency is at most Q2 and never equals full physical acceptance.
         summary["method"] = "consistency_bundle"
     elif post.get("numeric_diagnostic_passed") is True:
         summary["method"] = "numeric_diagnostic"
@@ -953,7 +960,10 @@ class SkillStore:
                 postconditions_raw = selected.pop("postconditions")
                 evidence_raw = selected.pop("physics_evidence")
                 selected["verification_summary"] = _summarize_verification(
-                    postconditions_raw, selected["validator_version"]
+                    postconditions_raw,
+                    selected["validator_version"],
+                    status=item["status"],
+                    quality_level=item["quality_level"],
                 )
                 if selected["validator_version"] == "general-helmholtz.v1":
                     from app.skill_spec import prepare_skill_spec
