@@ -334,3 +334,48 @@ def test_detail_audit_revision_rejects_same_timestamp_concurrent_revalidation(cl
     assert current["updated_at"]==item["updated_at"] and current["audit_revision"]>item["audit_revision"]
     with service.STORE._read_db() as db:
         assert not db.execute("SELECT 1 FROM skill_events WHERE event_type='revalidation_requested'").fetchone()
+
+
+def test_detail_exposes_bounded_verification_summary_without_leaking_evidence(client, monkeypatch):
+    monkeypatch.setattr(config, "SKILL_LIBRARY_ENABLED", True)
+    sid = candidate(service.STORE)
+    detail = client.get("/skills/api/" + sid).json()
+    selected = detail["item"]["selected_version"]
+    assert detail["available"] and not detail["trust_verified"]
+    assert "physics_evidence" not in selected and "postconditions" not in selected
+    assert selected["verification_summary"] == {
+        "passed": False,
+        "method": "signal_check",
+        "validator": "physics_gate.v1",
+    }
+
+    with sqlite3.connect(service.STORE.path) as db:
+        db.execute(
+            "UPDATE skill_versions SET validator_version=?, postconditions=?, physics_evidence=? WHERE skill_id=?",
+            (
+                "managed-local-plane-wave.v1",
+                '{"fixed_analytic_pass":true,"verdict":"normal"}',
+                '{"capsule_sha256":"' + "a" * 64 + '","validator_sha256":"' + "b" * 64 + '"}',
+                sid,
+            ),
+        )
+    verified = client.get("/skills/api/" + sid).json()
+    v_selected = verified["item"]["selected_version"]
+    assert verified["available"] and not verified["trust_verified"]
+    assert "physics_evidence" not in v_selected and "postconditions" not in v_selected
+    assert v_selected["verification_summary"] == {
+        "passed": True,
+        "method": "fixed_analytic",
+        "validator": "managed-local-plane-wave.v1",
+    }
+    assert "a" * 64 not in str(verified) and "b" * 64 not in str(verified)
+
+    with sqlite3.connect(service.STORE.path) as db:
+        db.execute("UPDATE skill_versions SET postconditions=? WHERE skill_id=?", ("not-json", sid))
+    degraded = client.get("/skills/api/" + sid).json()
+    assert degraded["available"]
+    assert degraded["item"]["selected_version"]["verification_summary"] == {
+        "passed": False,
+        "method": None,
+        "validator": "managed-local-plane-wave.v1",
+    }
