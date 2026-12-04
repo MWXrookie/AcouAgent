@@ -66,9 +66,13 @@ const verificationMethodLabels={fixed_analytic:'固定解析解对照',exact_mag
 function verificationText(summary){
  if(!summary||typeof summary!=='object')return '未记录独立物理验证';
  const method=verificationMethodLabels[summary.method]||summary.method||'';
- if(summary.passed)return '已记录完整物理验证通过'+(method?'（'+method+'）':'');
+ if(summary.passed){
+  if(summary.method==='exact_magnitude_reference')return '幅值验证通过（相位未验证）';
+  return '已记录物理验证通过'+(method?'（'+method+'）':'');
+ }
  if(summary.method==='consistency_bundle')return '未通过完整物理验证（仅通过多网格一致性检查，属 Q2 候选）';
- if(summary.method==='fixed_analytic'||summary.method==='exact_magnitude_reference')return '待重新独立物理验证（历史曾记录'+method+'）';
+ if(summary.method==='exact_magnitude_reference')return '待重新独立物理验证（历史曾记录幅值参考场对照，相位未验证）';
+ if(summary.method==='fixed_analytic')return '待重新独立物理验证（历史曾记录'+method+'）';
  return '待独立物理验证'+(method?'（仅完成'+method+'）':'');
 }
 function skillName(item){return plainMathText(rawSkillName(item))}

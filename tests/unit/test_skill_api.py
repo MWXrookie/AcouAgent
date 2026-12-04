@@ -423,3 +423,7 @@ def test_q2_consistency_candidate_never_reports_full_physical_pass(client, monke
         "method": "consistency_bundle",
         "validator": "consistency-source.v1",
     }
+    page = client.get("/skills")
+    assert page.status_code == 200
+    assert "幅值验证通过（相位未验证）" in page.text
+    assert "已记录完整物理验证通过" not in page.text
