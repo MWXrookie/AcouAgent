@@ -235,6 +235,47 @@ def preconditions_match(preconditions: Mapping[str, Any], parameters: Mapping[st
     return True
 
 
+def _summarize_verification(
+    postconditions_raw: Any,
+    validator_version: str,
+    *,
+    status: str | None = None,
+    quality_level: str | None = None,
+) -> dict[str, Any]:
+    """Read-only summary of recorded version checks; never exposes hashes or grants trust."""
+    summary: dict[str, Any] = {
+        "passed": False,
+        "method": None,
+        "validator": validator_version,
+    }
+    if not isinstance(postconditions_raw, str) or len(postconditions_raw) > 4096:
+        return summary
+    try:
+        post = json.loads(postconditions_raw)
+    except (ValueError, TypeError):
+        return summary
+    if not isinstance(post, dict):
+        return summary
+    verdict = post.get("verdict")
+    eligible_for_full_pass = status == "active" and quality_level == "Q4"
+    if post.get("fixed_analytic_pass") is True and verdict == "normal":
+        summary["passed"] = eligible_for_full_pass
+        summary["method"] = "fixed_analytic"
+    elif post.get("validation_scope") == "exact_magnitude_reference" and verdict == "normal":
+        summary["passed"] = eligible_for_full_pass
+        summary["method"] = "exact_magnitude_reference"
+    elif post.get("consistency_bundle_passed") is True:
+        # Self-consistency is at most Q2 and never equals full physical acceptance.
+        summary["method"] = "consistency_bundle"
+    elif post.get("numeric_diagnostic_passed") is True:
+        summary["method"] = "numeric_diagnostic"
+    elif post.get("numeric_prerequisites_passed") is True:
+        summary["method"] = "numeric_prerequisites"
+    elif post.get("has_signal") is True:
+        summary["method"] = "signal_check"
+    return summary
+
+
 class SkillStore:
     """Own a SQLite skill database at a server-selected path."""
 
@@ -905,6 +946,7 @@ class SkillStore:
                     substr(reference_skill_ids,1,1025) reference_skill_ids,
                     substr(source_run_id,1,129) source_run_id,
                     substr(validator_version,1,129) validator_version,
+                    substr(postconditions,1,4097) postconditions,
                     substr(physics_evidence,1,64001) physics_evidence, created_at FROM skill_versions
                     WHERE skill_id=? AND (? IS NULL OR version=?) ORDER BY version DESC LIMIT 1""",
                     (skill_id, version, version)).fetchone()
@@ -915,7 +957,14 @@ class SkillStore:
                         or len(selected["code_template"].encode()) > 20000
                         or len(selected["source_run_id"]) > 128 or len(selected["validator_version"]) > 128):
                     return unavailable
+                postconditions_raw = selected.pop("postconditions")
                 evidence_raw = selected.pop("physics_evidence")
+                selected["verification_summary"] = _summarize_verification(
+                    postconditions_raw,
+                    selected["validator_version"],
+                    status=item["status"],
+                    quality_level=item["quality_level"],
+                )
                 if selected["validator_version"] == "general-helmholtz.v1":
                     from app.skill_spec import prepare_skill_spec
                     if len(evidence_raw.encode()) > 64000:return unavailable

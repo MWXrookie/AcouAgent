@@ -334,3 +334,96 @@ def test_detail_audit_revision_rejects_same_timestamp_concurrent_revalidation(cl
     assert current["updated_at"]==item["updated_at"] and current["audit_revision"]>item["audit_revision"]
     with service.STORE._read_db() as db:
         assert not db.execute("SELECT 1 FROM skill_events WHERE event_type='revalidation_requested'").fetchone()
+
+
+def test_detail_exposes_bounded_verification_summary_without_leaking_evidence(client, monkeypatch):
+    monkeypatch.setattr(config, "SKILL_LIBRARY_ENABLED", True)
+    sid = candidate(service.STORE)
+    detail = client.get("/skills/api/" + sid).json()
+    selected = detail["item"]["selected_version"]
+    assert detail["available"] and not detail["trust_verified"]
+    assert "physics_evidence" not in selected and "postconditions" not in selected
+    assert selected["verification_summary"] == {
+        "passed": False,
+        "method": "signal_check",
+        "validator": "physics_gate.v1",
+    }
+
+    with sqlite3.connect(service.STORE.path) as db:
+        db.execute(
+            "UPDATE simulation_skills SET status='active', quality_level='Q4' WHERE skill_id=?",
+            (sid,),
+        )
+        db.execute(
+            "UPDATE skill_versions SET validator_version=?, postconditions=?, physics_evidence=? WHERE skill_id=?",
+            (
+                "managed-local-plane-wave.v1",
+                '{"fixed_analytic_pass":true,"verdict":"normal"}',
+                '{"capsule_sha256":"' + "a" * 64 + '","validator_sha256":"' + "b" * 64 + '"}',
+                sid,
+            ),
+        )
+    verified = client.get("/skills/api/" + sid).json()
+    v_selected = verified["item"]["selected_version"]
+    assert verified["available"] and not verified["trust_verified"]
+    assert "physics_evidence" not in v_selected and "postconditions" not in v_selected
+    assert v_selected["verification_summary"] == {
+        "passed": True,
+        "method": "fixed_analytic",
+        "validator": "managed-local-plane-wave.v1",
+    }
+    assert "a" * 64 not in str(verified) and "b" * 64 not in str(verified)
+
+    # Returning a skill to Q2 candidate must not continue reporting full physical pass.
+    with sqlite3.connect(service.STORE.path) as db:
+        db.execute(
+            "UPDATE simulation_skills SET status='candidate', quality_level='Q2' WHERE skill_id=?",
+            (sid,),
+        )
+    downgraded = client.get("/skills/api/" + sid).json()
+    assert downgraded["available"] and not downgraded["trust_verified"]
+    assert downgraded["item"]["selected_version"]["verification_summary"] == {
+        "passed": False,
+        "method": "fixed_analytic",
+        "validator": "managed-local-plane-wave.v1",
+    }
+
+    with sqlite3.connect(service.STORE.path) as db:
+        db.execute("UPDATE skill_versions SET postconditions=? WHERE skill_id=?", ("not-json", sid))
+    degraded = client.get("/skills/api/" + sid).json()
+    assert degraded["available"]
+    assert degraded["item"]["selected_version"]["verification_summary"] == {
+        "passed": False,
+        "method": None,
+        "validator": "managed-local-plane-wave.v1",
+    }
+
+
+def test_q2_consistency_candidate_never_reports_full_physical_pass(client, monkeypatch):
+    monkeypatch.setattr(config, "SKILL_LIBRARY_ENABLED", True)
+    sid = service.STORE.create_candidate(
+        scenario_type="initial_pressure_2d",
+        state_text="均匀周期高斯初压；有限解析对照及四实验候选，完整物理验收未通过",
+        normalized_params={"frequency_hz": 500000, "dx_m": 0.00025},
+        code_template="print('consistency')",
+        postconditions={"has_signal": True, "consistency_bundle_passed": True},
+        physics_evidence={"scope": "consistency-source.v1", "manifest_sha256": "c" * 64},
+        source_run_id="consistency-run-1",
+        validator_version="consistency-source.v1",
+        quality_level="Q2",
+    )
+    detail = client.get("/skills/api/" + sid).json()
+    selected = detail["item"]["selected_version"]
+    assert detail["available"] and not detail["trust_verified"]
+    assert detail["item"]["status"] == "candidate" and detail["item"]["quality_level"] == "Q2"
+    assert "physics_evidence" not in selected and "postconditions" not in selected
+    assert "c" * 64 not in str(detail)
+    assert selected["verification_summary"] == {
+        "passed": False,
+        "method": "consistency_bundle",
+        "validator": "consistency-source.v1",
+    }
+    page = client.get("/skills")
+    assert page.status_code == 200
+    assert "幅值验证通过（相位未验证）" in page.text
+    assert "已记录完整物理验证通过" not in page.text
