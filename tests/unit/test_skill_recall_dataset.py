@@ -1,14 +1,18 @@
 """Unit tests for the portable skill-recall.v1 dataset builder."""
+from contextlib import closing
+import hashlib
 import json
 from pathlib import Path
 import sqlite3
 
 import pytest
 
-from app.skill_general_library import VALIDATOR as GENERAL_VALIDATOR, query_fingerprint
+from app import config, skill_retrieval
+from app.skill_general_library import VALIDATOR as GENERAL_VALIDATOR
 from app.skill_local_catalog import SCOPES, specification
-from app.skill_store import SkillStore, normalize_parameters, skill_fingerprint
-from scripts.validation.skill_recall_dataset import build_dataset, main
+from app.skill_spec import prepare_skill_spec
+from app.skill_store import SkillStore, _canonical_json, normalize_parameters
+from scripts.validation.skill_recall_dataset import _UNIT_ALIAS_SCOPES, _slug, build_dataset, main
 from scripts.validation.skill_recall_evaluation import evaluate, read_dataset
 
 
@@ -19,11 +23,13 @@ def _seed_fixed_store(path: Path) -> tuple[SkillStore, dict[str, str]]:
     for scope in SCOPES:
         spec = specification(scope)
         params = spec["parameters"]
+        param_sha = hashlib.sha256(_canonical_json(params).encode("utf-8")).hexdigest()
         sid = store.create_candidate(
             scenario_type=spec["scene"],
             state_text=spec["state_text"],
             normalized_params=params,
             code_template="print('fixture')\n",
+            preconditions={"dimensions": 2, "parameters_sha256": param_sha},
             postconditions={"verdict": "normal", "fixed_analytic_pass": True},
             physics_evidence={"scope": scope},
             source_run_id="seed-" + scope,
@@ -40,10 +46,6 @@ def _seed_fixed_store(path: Path) -> tuple[SkillStore, dict[str, str]]:
 
 
 def _seed_general_examples(store: SkillStore) -> dict[str, str]:
-    import hashlib
-    from app.skill_spec import prepare_skill_spec
-    from app.skill_store import _canonical_json
-
     store.migrate_skill_authoring()
     examples = Path(__file__).resolve().parents[2] / "docs" / "skills-next" / "examples"
     case_to_id: dict[str, str] = {}
@@ -58,7 +60,7 @@ def _seed_general_examples(store: SkillStore) -> dict[str, str]:
         norm = prepared["normalized_parameters"]
         preconds = {
             "dimensions": 2,
-            "parameters_sha256": hashlib.sha256(_canonical_json(norm).encode()).hexdigest(),
+            "parameters_sha256": hashlib.sha256(_canonical_json(norm).encode("utf-8")).hexdigest(),
         }
         with store._db_existing_write() as db:
             db.execute("BEGIN IMMEDIATE")
@@ -84,20 +86,13 @@ def _seed_general_examples(store: SkillStore) -> dict[str, str]:
     return case_to_id
 
 
-def _fingerprint_search(store: SkillStore):
+def _shortlist_search(store: SkillStore):
+    """Exercise the real production _request + _shortlist precondition matcher."""
+
     def _search(scene: str, params_json: str, limit: int):
-        parsed = json.loads(params_json)
-        if parsed.get("normalizer_version") == "normalizer_v2":
-            fp = query_fingerprint(scene, parsed)
-        else:
-            fp = skill_fingerprint(scene, normalize_parameters(parsed))
+        normalized = skill_retrieval._request(scene, params_json, limit)
         with store._read_db() as db:
-            rows = db.execute(
-                """SELECT skill_id FROM simulation_skills
-                   WHERE scenario_type=? AND fingerprint=? AND status='active'
-                     AND quality_level='Q4' AND archived=0 LIMIT ?""",
-                (scene, fp, limit),
-            ).fetchall()
+            rows = skill_retrieval._shortlist(store, db, scene, normalized, limit)
         skills = [{"skill_id": r["skill_id"]} for r in rows]
         return {
             "skills": skills,
@@ -107,7 +102,7 @@ def _fingerprint_search(store: SkillStore):
     return _search
 
 
-def test_default_dataset_builds_30_valid_queries_and_passes_recall_contract(tmp_path):
+def test_default_dataset_builds_30_valid_queries_and_passes_real_shortlist(tmp_path):
     store, scope_to_id = _seed_fixed_store(tmp_path / "skills.db")
     before_bytes = store.path.read_bytes()
 
@@ -119,10 +114,16 @@ def test_default_dataset_builds_30_valid_queries_and_passes_recall_contract(tmp_
     negatives = [q for q in dataset["queries"] if not q["relevant_skill_ids"]]
     assert len(positives) == 17 and len(negatives) == 13
     assert {q["relevant_skill_ids"][0] for q in positives} == set(scope_to_id.values())
-    # Exercises unit-alias normalization on at least one positive query.
-    assert any("dx_mm" in q["parameters"] or "grid_size" in q["parameters"] for q in positives)
 
-    report = evaluate(json.dumps(dataset, ensure_ascii=False), _fingerprint_search(store))
+    by_id = {q["id"]: q for q in positives}
+    for scope in _UNIT_ALIAS_SCOPES:
+        matching = [q for qid, q in by_id.items() if qid.endswith("_" + _slug(scope))]
+        assert len(matching) == 1
+        params = matching[0]["parameters"]
+        assert "dx_mm" in params and "grid_size" in params
+        assert normalize_parameters(params) == specification(scope)["parameters"]
+
+    report = evaluate(json.dumps(dataset, ensure_ascii=False), _shortlist_search(store))
     assert report["query_count"] == 30
     assert report["positive_query_count"] == 17
     assert report["top3_hit_rate"] == 1.0
@@ -133,11 +134,24 @@ def test_default_dataset_builds_30_valid_queries_and_passes_recall_contract(tmp_
     assert store.path.read_bytes() == before_bytes
 
 
-def test_include_general_adds_b01_to_b03_positives_and_hard_negative(tmp_path):
+def test_include_general_requires_flags_and_passes_real_shortlist(tmp_path, monkeypatch):
     store, scope_to_id = _seed_fixed_store(tmp_path / "skills.db")
     case_to_id = _seed_general_examples(store)
 
-    dataset = build_dataset(store.path, include_general=True)
+    monkeypatch.setattr(config, "SKILL_AUTHORING_ENABLED", False)
+    monkeypatch.setattr(config, "SKILL_VALIDATION_ENABLED", False)
+    monkeypatch.setattr(config, "SKILL_GENERAL_ADMISSION_ENABLED", False)
+    with pytest.raises(ValueError, match="general_admission_flags_required"):
+        build_dataset(store.path, include_general=True)
+
+    monkeypatch.setattr(config, "SKILL_AUTHORING_ENABLED", True)
+    monkeypatch.setattr(config, "SKILL_VALIDATION_ENABLED", True)
+    monkeypatch.setattr(config, "SKILL_GENERAL_ADMISSION_ENABLED", True)
+
+    out = tmp_path / "recall-34.json"
+    assert main(["--database", str(store.path), "--include-general", "--output", str(out)]) == 0
+    raw = read_dataset(str(out))
+    dataset = json.loads(raw)
     assert len(dataset["queries"]) == 34
     positives = [q for q in dataset["queries"] if q["relevant_skill_ids"]]
     negatives = [q for q in dataset["queries"] if not q["relevant_skill_ids"]]
@@ -145,7 +159,7 @@ def test_include_general_adds_b01_to_b03_positives_and_hard_negative(tmp_path):
     expected_ids = set(scope_to_id.values()) | set(case_to_id.values())
     assert {q["relevant_skill_ids"][0] for q in positives} == expected_ids
 
-    report = evaluate(json.dumps(dataset, ensure_ascii=False), _fingerprint_search(store))
+    report = evaluate(raw, _shortlist_search(store))
     assert report["query_count"] == 34
     assert report["positive_query_count"] == 20
     assert report["top3_hit_rate"] == 1.0
@@ -153,31 +167,76 @@ def test_include_general_adds_b01_to_b03_positives_and_hard_negative(tmp_path):
     assert report["metric_targets_met"] is True
 
 
-def test_builder_fails_closed_on_missing_db_or_incomplete_skills(tmp_path):
+def test_builder_fails_closed_on_missing_db_lifecycle_states_and_negative_collision(tmp_path, monkeypatch):
     missing = tmp_path / "missing.db"
     with pytest.raises(ValueError, match="existing_skill_database_required"):
         build_dataset(missing)
     assert not missing.exists()
 
-    store, scope_to_id = _seed_fixed_store(tmp_path / "incomplete.db")
-    # Archiving or downgrading a required fixed skill must fail closed.
-    first_id = next(iter(scope_to_id.values()))
-    with sqlite3.connect(store.path) as db:
-        db.execute("UPDATE simulation_skills SET status='questioned' WHERE skill_id=?", (first_id,))
-    with pytest.raises(ValueError, match="missing_expected_skill"):
-        build_dataset(store.path)
+    for label, sql in (
+        ("questioned", "UPDATE simulation_skills SET status='questioned' WHERE skill_id=?"),
+        ("archived", "UPDATE simulation_skills SET archived=1 WHERE skill_id=?"),
+        ("q3_grade", "UPDATE simulation_skills SET quality_level='Q3' WHERE skill_id=?"),
+    ):
+        store, scope_to_id = _seed_fixed_store(tmp_path / f"{label}.db")
+        first_id = next(iter(scope_to_id.values()))
+        with closing(sqlite3.connect(store.path)) as db:
+            db.execute(sql, (first_id,))
+            db.commit()
+        with pytest.raises(ValueError, match="missing_expected_skill"):
+            build_dataset(store.path)
 
     # Asking for --include-general when B01-B03 are absent must fail closed.
-    store2, _ = _seed_fixed_store(tmp_path / "fixed_only.db")
+    monkeypatch.setattr(config, "SKILL_AUTHORING_ENABLED", True)
+    monkeypatch.setattr(config, "SKILL_VALIDATION_ENABLED", True)
+    monkeypatch.setattr(config, "SKILL_GENERAL_ADMISSION_ENABLED", True)
+    store_fixed, _ = _seed_fixed_store(tmp_path / "fixed_only.db")
     with pytest.raises(ValueError, match="missing_expected_skill:B01"):
-        build_dataset(store2.path, include_general=True)
+        build_dataset(store_fixed.path, include_general=True)
+
+    # Seeding an active Q4 skill matching a negative query must fail closed.
+    store_collide, _ = _seed_fixed_store(tmp_path / "collide.db")
+    neg_params = {
+        "dimensions": 2,
+        "solver_mode": "time_domain",
+        "medium_type": "homogeneous_water",
+        "sound_speed_m_s": 1500.0,
+        "density_kg_m3": 1000.0,
+        "frequency_hz": 500000.0,
+        "dx_m": [0.0005, 0.0005],
+        "grid_shape": [128, 128],
+        "pml_size": 16,
+        "t_end_s": 1.5e-5,
+        "boundary_condition": "absorbing_pml",
+    }
+    param_sha = hashlib.sha256(_canonical_json(normalize_parameters(neg_params)).encode("utf-8")).hexdigest()
+    cid = store_collide.create_candidate(
+        scenario_type="point_source_2d",
+        state_text="colliding point source",
+        normalized_params=neg_params,
+        code_template="print('collide')\n",
+        preconditions={"dimensions": 2, "parameters_sha256": param_sha},
+        postconditions={"verdict": "normal", "fixed_analytic_pass": True},
+        physics_evidence={"scope": "synthetic-collision"},
+        source_run_id="seed-collide",
+        validator_version="synthetic-collision",
+        quality_level="Q2",
+    )
+    with store_collide._db_existing_write() as db:
+        db.execute("UPDATE simulation_skills SET status='active', quality_level='Q4' WHERE skill_id=?", (cid,))
+    with pytest.raises(ValueError, match="negative_query_matches_existing_skill:neg_13_unregistered_point_source"):
+        build_dataset(store_collide.path)
 
 
-def test_cli_writes_readable_skill_recall_v1_file(tmp_path):
+def test_cli_writes_file_and_refuses_missing_db_or_overwrite(tmp_path):
+    assert main(["--database", str(tmp_path / "missing.db")]) == 1
+
     store, _ = _seed_fixed_store(tmp_path / "skills.db")
+    before_bytes = store.path.read_bytes()
+    assert main(["--database", str(store.path), "--output", str(store.path)]) == 1
+    assert store.path.read_bytes() == before_bytes
+
     out = tmp_path / "recall.json"
-    code = main(["--database", str(store.path), "--output", str(out)])
-    assert code == 0
-    raw = read_dataset(str(out))
-    parsed = json.loads(raw)
+    assert main(["--database", str(store.path), "--output", str(out)]) == 0
+    parsed = json.loads(read_dataset(str(out)))
     assert parsed["version"] == "skill-recall.v1" and len(parsed["queries"]) == 30

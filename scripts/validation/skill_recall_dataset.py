@@ -2,6 +2,9 @@
 
 Strictly read-only against the target SQLite database; never creates a missing
 database, modifies records, grants trust, or certifies dataset truth.
+Generation and evaluation must run under the same feature-flag configuration
+(in particular, --include-general requires SKILL_AUTHORING_ENABLED,
+SKILL_VALIDATION_ENABLED, and SKILL_GENERAL_ADMISSION_ENABLED to be true).
 """
 import argparse
 from contextlib import closing
@@ -12,7 +15,7 @@ import re
 import sqlite3
 import sys
 
-from app.skill_general_library import query_fingerprint
+from app.skill_general_library import enabled as general_enabled, query_fingerprint
 from app.skill_local_catalog import INTERFACE, PLANE, SCOPES, specification
 from app.skill_store import normalize_parameters, skill_fingerprint
 
@@ -22,10 +25,10 @@ _GENERAL_CASES = (
     ("B02", "b02-manual-skill.json"),
     ("B03", "b03-manual-skill.json"),
 )
-_UNIT_ALIAS_SCOPES = {
+_UNIT_ALIAS_SCOPES = (
     "managed-local-periodic-water-axial.v1",
     "managed-local-periodic-air-axial.v1",
-}
+)
 
 
 def _slug(text: str) -> str:
@@ -35,14 +38,17 @@ def _slug(text: str) -> str:
 def _with_unit_aliases(params: dict) -> dict:
     aliased = copy.deepcopy(params)
     dx = aliased.pop("dx_m")
-    aliased["dx_mm"] = [round(float(v) * 1000.0, 9) for v in dx] if isinstance(dx, list) else round(float(dx) * 1000.0, 9)
+    if isinstance(dx, list):
+        aliased["dx_mm"] = [round(float(v) * 1000.0, 9) for v in dx]
+    else:
+        aliased["dx_mm"] = round(float(dx) * 1000.0, 9)
     aliased["grid_size"] = aliased.pop("grid_shape")
     if normalize_parameters(aliased) != params:
         raise ValueError("unit_alias_normalization_mismatch")
     return aliased
 
 
-def _lookup_active_q4(db: sqlite3.Connection, scenario_type: str, fingerprint: str, label: str) -> str:
+def _find_active_q4(db: sqlite3.Connection, scenario_type: str, fingerprint: str) -> str | None:
     row = db.execute(
         """SELECT skill_id FROM simulation_skills
            WHERE scenario_type=? AND fingerprint=? AND status='active'
@@ -50,9 +56,27 @@ def _lookup_active_q4(db: sqlite3.Connection, scenario_type: str, fingerprint: s
            LIMIT 1""",
         (scenario_type, fingerprint),
     ).fetchone()
-    if row is None:
+    return str(row[0]) if row is not None else None
+
+
+def _lookup_active_q4(db: sqlite3.Connection, scenario_type: str, fingerprint: str, label: str) -> str:
+    skill_id = _find_active_q4(db, scenario_type, fingerprint)
+    if skill_id is None:
         raise ValueError(f"missing_expected_skill:{label}")
-    return str(row[0])
+    return skill_id
+
+
+def _assert_no_negative_collision(db: sqlite3.Connection, queries: list[dict]) -> None:
+    for query in queries:
+        if query["relevant_skill_ids"]:
+            continue
+        params = query["parameters"]
+        if params.get("normalizer_version") == "normalizer_v2":
+            fp = query_fingerprint(query["scenario_type"], params)
+        else:
+            fp = skill_fingerprint(query["scenario_type"], normalize_parameters(params))
+        if _find_active_q4(db, query["scenario_type"], fp) is not None:
+            raise ValueError(f"negative_query_matches_existing_skill:{query['id']}")
 
 
 def _fixed_negatives() -> list[dict]:
@@ -72,7 +96,8 @@ def _fixed_negatives() -> list[dict]:
     shifted_k = copy.deepcopy(tissue_harm["modal_wavenumber_rad_per_m"])
     shifted_k[0] = [round(v * 1.5, 9) for v in shifted_k[0]]
 
-    dx_double = [round(v * 2.0, 9) for v in plane_p["dx_m"]] if isinstance(plane_p["dx_m"], list) else round(plane_p["dx_m"] * 2.0, 9)
+    dx = plane_p["dx_m"]
+    dx_double = [round(v * 2.0, 9) for v in dx] if isinstance(dx, list) else round(dx * 2.0, 9)
     grid_double = [plane_p["grid_shape"][0] * 2, plane_p["grid_shape"][1]]
 
     return [
@@ -170,6 +195,11 @@ def _fixed_negatives() -> list[dict]:
 
 
 def build_dataset(database: str | Path, *, include_general: bool = False) -> dict:
+    if include_general and not general_enabled():
+        raise ValueError(
+            "general_admission_flags_required:"
+            "SKILL_AUTHORING_ENABLED,SKILL_VALIDATION_ENABLED,SKILL_GENERAL_ADMISSION_ENABLED"
+        )
     db_path = Path(database)
     if not db_path.is_file():
         raise ValueError("existing_skill_database_required")
@@ -182,7 +212,10 @@ def build_dataset(database: str | Path, *, include_general: bool = False) -> dic
             spec = specification(scope)
             fp = skill_fingerprint(spec["scene"], spec["parameters"])
             skill_id = _lookup_active_q4(db, spec["scene"], fp, scope)
-            params = _with_unit_aliases(spec["parameters"]) if scope in _UNIT_ALIAS_SCOPES else copy.deepcopy(spec["parameters"])
+            if scope in _UNIT_ALIAS_SCOPES:
+                params = _with_unit_aliases(spec["parameters"])
+            else:
+                params = copy.deepcopy(spec["parameters"])
             queries.append(
                 {
                     "id": f"pos_{idx:02d}_{_slug(scope)}",
@@ -230,6 +263,8 @@ def build_dataset(database: str | Path, *, include_general: bool = False) -> dic
                 }
             )
 
+        _assert_no_negative_collision(db, queries)
+
     return {
         "version": "skill-recall.v1",
         "annotation_status": "operator_declared",
@@ -244,6 +279,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--output", type=Path)
     args = parser.parse_args(argv)
     try:
+        if args.output is not None and args.output.resolve() == args.database.resolve():
+            raise ValueError("output_cannot_overwrite_database")
         dataset = build_dataset(args.database, include_general=args.include_general)
         encoded = json.dumps(dataset, ensure_ascii=False, indent=2, allow_nan=False) + "\n"
         if args.output is not None:
