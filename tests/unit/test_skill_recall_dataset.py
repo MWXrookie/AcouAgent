@@ -2,6 +2,7 @@
 from contextlib import closing
 import hashlib
 import json
+import os
 from pathlib import Path
 import sqlite3
 
@@ -234,6 +235,30 @@ def test_cli_writes_file_and_refuses_missing_db_or_overwrite(tmp_path):
     store, _ = _seed_fixed_store(tmp_path / "skills.db")
     before_bytes = store.path.read_bytes()
     assert main(["--database", str(store.path), "--output", str(store.path)]) == 1
+    assert store.path.read_bytes() == before_bytes
+
+    # Hard-link alias pointing to the same SQLite inode must also be refused
+    # without corrupting or replacing the underlying database bytes.
+    hardlink = tmp_path / "hardlink-alias.json"
+    os.link(store.path, hardlink)
+    assert main(["--database", str(store.path), "--output", str(hardlink)]) == 1
+    assert store.path.read_bytes() == before_bytes
+    assert hardlink.read_bytes() == before_bytes
+    with closing(sqlite3.connect(store.path)) as db:
+        assert db.execute("PRAGMA quick_check").fetchone()[0] == "ok"
+
+    # Sidecar SQLite journal/WAL paths must also be refused.
+    wal_path = Path(str(store.path) + "-wal")
+    wal_path.write_bytes(b"wal-bytes")
+    wal_alias = tmp_path / "wal-hardlink.json"
+    os.link(wal_path, wal_alias)
+    assert main(["--database", str(store.path), "--output", str(wal_alias)]) == 1
+    assert wal_path.read_bytes() == b"wal-bytes"
+
+    # Symlink alias pointing to the database must also be refused safely.
+    symlink = tmp_path / "symlink-alias.json"
+    os.symlink(store.path, symlink)
+    assert main(["--database", str(store.path), "--output", str(symlink)]) == 1
     assert store.path.read_bytes() == before_bytes
 
     out = tmp_path / "recall.json"

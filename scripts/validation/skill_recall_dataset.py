@@ -10,10 +10,13 @@ import argparse
 from contextlib import closing
 import copy
 import json
+import os
 from pathlib import Path
 import re
 import sqlite3
+import stat
 import sys
+import tempfile
 
 from app.skill_general_library import enabled as general_enabled, query_fingerprint
 from app.skill_local_catalog import INTERFACE, PLANE, SCOPES, specification
@@ -272,6 +275,45 @@ def build_dataset(database: str | Path, *, include_general: bool = False) -> dic
     }
 
 
+def _protected_db_paths(database: Path) -> list[Path]:
+    resolved = database.resolve()
+    candidates = [database, resolved]
+    for base in (database, resolved):
+        for suffix in ("-wal", "-shm", "-journal"):
+            candidates.append(Path(str(base) + suffix))
+    return candidates
+
+
+def _check_output_target(output: Path, database: Path) -> None:
+    protected = _protected_db_paths(database)
+    out_resolved = output.resolve()
+    if any(out_resolved == p.resolve() for p in protected):
+        raise ValueError("output_cannot_overwrite_database")
+    if os.path.exists(output):
+        for p in protected:
+            if os.path.exists(p) and os.path.samefile(output, p):
+                raise ValueError("output_cannot_overwrite_database")
+    if os.path.lexists(output):
+        mode = os.lstat(output).st_mode
+        if not stat.S_ISREG(mode):
+            raise ValueError("output_regular_file_required")
+
+
+def _write_output_safely(output: Path, database: Path, payload: bytes) -> None:
+    _check_output_target(output, database)
+    output.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=".skill-recall-", suffix=".tmp", dir=str(output.parent))
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(payload)
+        _check_output_target(output, database)
+        os.replace(tmp_name, output)
+    except BaseException:
+        if os.path.lexists(tmp_name):
+            os.unlink(tmp_name)
+        raise
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--database", type=Path, required=True)
@@ -279,13 +321,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--output", type=Path)
     args = parser.parse_args(argv)
     try:
-        if args.output is not None and args.output.resolve() == args.database.resolve():
-            raise ValueError("output_cannot_overwrite_database")
+        if args.output is not None:
+            _check_output_target(args.output, args.database)
         dataset = build_dataset(args.database, include_general=args.include_general)
         encoded = json.dumps(dataset, ensure_ascii=False, indent=2, allow_nan=False) + "\n"
         if args.output is not None:
-            args.output.parent.mkdir(parents=True, exist_ok=True)
-            args.output.write_bytes(encoded.encode("utf-8"))
+            _write_output_safely(args.output, args.database, encoded.encode("utf-8"))
         else:
             sys.stdout.write(encoded)
         return 0
