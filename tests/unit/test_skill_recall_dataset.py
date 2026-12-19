@@ -261,6 +261,21 @@ def test_cli_writes_file_and_refuses_missing_db_or_overwrite(tmp_path):
     assert main(["--database", str(store.path), "--output", str(symlink)]) == 1
     assert store.path.read_bytes() == before_bytes
 
+    # Ancestor directories that would occupy SQLite sidecar paths (-wal/-shm/-journal)
+    # must be refused BEFORE mkdir, leaving no directory behind and DB reopenable.
+    wal_path.unlink()
+    for suffix in ("-wal", "-shm", "-journal"):
+        reserved = Path(str(store.path) + suffix)
+        if reserved.exists():
+            reserved.unlink()
+        nested_out = reserved / "nested" / "recall.json"
+        assert main(["--database", str(store.path), "--output", str(nested_out)]) == 1
+        assert not reserved.exists()
+        assert not nested_out.exists()
+    with closing(sqlite3.connect(store.path)) as db:
+        assert db.execute("PRAGMA quick_check").fetchone()[0] == "ok"
+        assert db.execute("SELECT COUNT(*) FROM simulation_skills").fetchone()[0] == 17
+
     out = tmp_path / "recall.json"
     assert main(["--database", str(store.path), "--output", str(out)]) == 0
     parsed = json.loads(read_dataset(str(out)))

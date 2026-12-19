@@ -286,13 +286,16 @@ def _protected_db_paths(database: Path) -> list[Path]:
 
 def _check_output_target(output: Path, database: Path) -> None:
     protected = _protected_db_paths(database)
-    out_resolved = output.resolve()
-    if any(out_resolved == p.resolve() for p in protected):
+    protected_resolved = {p.resolve() for p in protected}
+    candidates = [output, *output.parents]
+    resolved_candidates = [output.resolve(), *output.resolve().parents]
+    if any(c in protected_resolved for c in resolved_candidates):
         raise ValueError("output_cannot_overwrite_database")
-    if os.path.exists(output):
-        for p in protected:
-            if os.path.exists(p) and os.path.samefile(output, p):
-                raise ValueError("output_cannot_overwrite_database")
+    for candidate in candidates:
+        if os.path.exists(candidate):
+            for p in protected:
+                if os.path.exists(p) and os.path.samefile(candidate, p):
+                    raise ValueError("output_cannot_overwrite_database")
     if os.path.lexists(output):
         mode = os.lstat(output).st_mode
         if not stat.S_ISREG(mode):
